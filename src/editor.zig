@@ -1,8 +1,8 @@
 const std = @import("std");
 const BufferMod = @import("buffer.zig");
 const Buffer = BufferMod.TextBuffer;
-const Range = BufferMod.Range;
 const Encoding = BufferMod.Encoding;
+const Range = BufferMod.Range;
 const Syntax = @import("syntax.zig");
 const Regex = @import("regex.zig").Regex;
 const Match = @import("regex.zig").Match;
@@ -1368,6 +1368,12 @@ pub const Editor = struct {
     }
 
     fn handlePaste(self: *Editor, raw: []const u8) !void {
+        if (raw.len > Term.MAX_PASTE_BYTES) {
+            self.setStatus("Paste rejected: exceeds 64 MB limit", true);
+            return;
+        }
+        if (raw.len == 0) return;
+
         if (self.panel != .none) {
             // Paste first line into active input field
             const nl = std.mem.indexOfAny(u8, raw, "\r\n") orelse raw.len;
@@ -1386,7 +1392,12 @@ pub const Editor = struct {
     }
 
     fn pasteText(self: *Editor, raw: []const u8) !void {
+        if (raw.len > Term.MAX_PASTE_BYTES) {
+            self.setStatus("Paste rejected: exceeds 64 MB limit", true);
+            return;
+        }
         if (raw.len == 0) return;
+
         // Normalize CRLF -> LF
         var norm = std.ArrayList(u8).init(self.allocator);
         defer norm.deinit();
@@ -2806,46 +2817,6 @@ pub fn codepointWidth(cp: u21) usize {
     return 1;
 }
 
-pub fn strDisplayWidth(s: []const u8) usize {
-    var cols: usize = 0;
-    var i: usize = 0;
-    while (i < s.len) {
-        const dec = decodeCharWidth(s[i..]);
-        cols += dec.width;
-        i += dec.byte_len;
-    }
-    return cols;
-}
-
-pub fn sliceFittingColumns(s: []const u8, max_cols: usize) struct { bytes: usize, cols: usize } {
-    var cols: usize = 0;
-    var i: usize = 0;
-    while (i < s.len) {
-        const dec = decodeCharWidth(s[i..]);
-        if (cols + dec.width > max_cols) break;
-        cols += dec.width;
-        i += dec.byte_len;
-    }
-    return .{ .bytes = i, .cols = cols };
-}
-
-fn writeSpaces(w: anytype, n: usize) !void {
-    const spaces = "                                                                ";
-    var rem = n;
-    while (rem > 0) {
-        const chunk = @min(rem, spaces.len);
-        try w.writeAll(spaces[0..chunk]);
-        rem -= chunk;
-    }
-}
-
-fn countDigits(n: usize) usize {
-    var v = n;
-    var d: usize = 1;
-    while (v >= 10) : (v /= 10) d += 1;
-    return d;
-}
-
 test "Unicode display width and UTF-8 column truncation for Japanese CJK text" {
     // Each Japanese character (Hiragana, Katakana, Kanji) occupies 2 terminal columns (3 UTF-8 bytes)
     try std.testing.expectEqual(@as(usize, 12), strDisplayWidth("日本語テスト"));
@@ -2863,5 +2834,47 @@ test "Unicode display width and UTF-8 column truncation for Japanese CJK text" {
     const fit2 = sliceFittingColumns("日本語.zig", 6);
     try std.testing.expectEqual(@as(usize, 9), fit2.bytes);
     try std.testing.expectEqual(@as(usize, 6), fit2.cols);
+}
+fn countDigits(value: usize) usize {
+    if (value == 0) return 1;
+    var n = value;
+    var digits: usize = 0;
+    while (n > 0) : (n /= 10) digits += 1;
+    return digits;
+}
+
+pub fn strDisplayWidth(text: []const u8) usize {
+    var i: usize = 0;
+    var width: usize = 0;
+    while (i < text.len) {
+        const decoded = decodeCharWidth(text[i..]);
+        i += @max(decoded.byte_len, 1);
+        width += decoded.width;
+    }
+    return width;
+}
+
+pub fn sliceFittingColumns(text: []const u8, max_cols: usize) struct { bytes: usize, cols: usize } {
+    var i: usize = 0;
+    var cols: usize = 0;
+    while (i < text.len) {
+        const decoded = decodeCharWidth(text[i..]);
+        const next = @max(decoded.byte_len, 1);
+        if (cols + decoded.width > max_cols) break;
+        i += next;
+        cols += decoded.width;
+    }
+    return .{ .bytes = i, .cols = cols };
+}
+
+fn writeSpaces(w: anytype, count: usize) !void {
+    if (count == 0) return;
+    const spaces = "                                                                ";
+    var remaining = count;
+    while (remaining > 0) {
+        const n = @min(remaining, spaces.len);
+        try w.writeAll(spaces[0..n]);
+        remaining -= n;
+    }
 }
 

@@ -172,7 +172,7 @@ const w32 = if (is_windows) struct {
         lfClipPrecision: u8 = 0,
         lfQuality: u8 = 5,
         lfPitchAndFamily: u8 = 0,
-        lfFaceName: [32]WCHAR = [_]WCHAR{0} ** 32,
+        lfFaceName: [32]WCHAR = [_]WCHAR{0}**32,
     };
 
     const TEXTMETRICW = extern struct {
@@ -476,7 +476,7 @@ pub const Win32Gui = if (is_windows) struct {
         // Update window title to show current font & size
         var title_buf: [192]u8 = undefined;
         const title_utf8 = std.fmt.bufPrint(&title_buf, "zedit — {s} ({d}px)", .{ face_utf8, height_pt }) catch "zedit";
-        var title_w: [192:0]u16 = [_:0]u16{0} ** 192;
+        var title_w: [192:0]u16 = [_:0]u16{0}**192;
         if (std.unicode.utf8ToUtf16Le(&title_w, title_utf8)) |tlen| {
             title_w[tlen] = 0;
             _ = w32.SetWindowTextW(self.hwnd, &title_w);
@@ -605,7 +605,7 @@ pub const Win32Gui = if (is_windows) struct {
             return;
         }
 
-        var nums: [16]usize = [_]usize{0} ** 16;
+        var nums: [16]usize = [_]usize{0}**16;
         var count: usize = 0;
         if (params.len > 0) {
             var it = std.mem.splitScalar(u8, params, ';');

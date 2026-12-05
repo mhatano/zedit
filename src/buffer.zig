@@ -219,9 +219,26 @@ pub const TextBuffer = struct {
         const encoded = try Enc.encodeFromUtf8(self.allocator, utf8, self.encoding, self.crlf);
         defer self.allocator.free(encoded);
 
-        const file = try std.fs.cwd().createFile(file_path, .{ .truncate = true });
-        defer file.close();
+        const temp_path = try std.fmt.allocPrint(
+            self.allocator,
+            "{s}.zedit-tmp-{d}",
+            .{ file_path, std.time.nanoTimestamp() },
+        );
+        defer self.allocator.free(temp_path);
+
+        const file = std.fs.cwd().createFile(temp_path, .{ .truncate = true }) catch |err| return err;
+        errdefer {
+            file.close();
+            std.fs.cwd().deleteFile(temp_path) catch {};
+        }
+
         try file.writeAll(encoded);
+        file.close();
+
+        std.fs.cwd().rename(temp_path, file_path) catch |err| {
+            std.fs.cwd().deleteFile(temp_path) catch {};
+            return err;
+        };
         self.saved_undo_len = self.undo_stack.items.len;
     }
 

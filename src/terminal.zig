@@ -145,7 +145,7 @@ const win32 = if (is_windows) struct {
         dwFontSize: COORD = .{ .X = 0, .Y = 16 },
         FontFamily: w.UINT = 54, // FF_MODERN | FIXED_PITCH | TMPF_TRUETYPE
         FontWeight: w.UINT = 400, // FW_NORMAL
-        FaceName: [32]WCHAR = [_]WCHAR{0} ** 32,
+        FaceName: [32]WCHAR = [_]WCHAR{0}**32,
     };
 
     const LOGFONTW = extern struct {
@@ -162,7 +162,7 @@ const win32 = if (is_windows) struct {
         lfClipPrecision: u8 = 0,
         lfQuality: u8 = 0,
         lfPitchAndFamily: u8 = 0,
-        lfFaceName: [32]WCHAR = [_]WCHAR{0} ** 32,
+        lfFaceName: [32]WCHAR = [_]WCHAR{0}**32,
     };
 
     const ENUMLOGFONTEXW = extern struct {
@@ -638,11 +638,17 @@ pub const Terminal = struct {
             "C:\\Windows";
         const root_str = if (sysroot_utf8.len > 0) sysroot_utf8 else "C:\\Windows";
 
+        var conhost_utf8 = std.ArrayList(u8).init(allocator);
+        defer conhost_utf8.deinit();
+        conhost_utf8.writer().print("{s}\\System32\\conhost.exe", .{root_str}) catch return false;
+        const conhost_w = std.unicode.utf8ToUtf16LeAllocZ(allocator, conhost_utf8.items) catch return false;
+        defer allocator.free(conhost_w);
+
         var cmd_utf8 = std.ArrayList(u8).init(allocator);
         defer cmd_utf8.deinit();
-        cmd_utf8.writer().print("\"{s}\\System32\\conhost.exe\" \"{s}\"", .{ root_str, exe_path }) catch return false;
+        appendWindowsArg(&cmd_utf8, exe_path) catch return false;
         for (raw_args[1..]) |a| {
-            cmd_utf8.writer().print(" \"{s}\"", .{a}) catch return false;
+            appendWindowsArg(&cmd_utf8, a) catch return false;
         }
 
         const cmd_w = std.unicode.utf8ToUtf16LeAllocZ(allocator, cmd_utf8.items) catch return false;
@@ -652,7 +658,7 @@ pub const Terminal = struct {
         var pi: win32.PROCESS_INFORMATION = undefined;
         // Note: conhost.exe is a GUI subsystem exe; launch with dwCreationFlags = 0 so Windows 11 DefTerm does not intercept it!
         if (win32.CreateProcessW(
-            null,
+            conhost_w.ptr,
             cmd_w.ptr,
             null,
             null,
@@ -789,7 +795,7 @@ pub const Terminal = struct {
                 .dwFontSize = .{ .X = 0, .Y = self.font_height },
                 .FontFamily = 54, // FF_MODERN | FIXED_PITCH | TMPF_TRUETYPE
                 .FontWeight = 400,
-                .FaceName = [_]u16{0} ** 32,
+                .FaceName = [_]u16{0}**32,
             };
             if (std.unicode.utf8ToUtf16Le(&fi.FaceName, opt.win_face)) |len| {
                 if (len < fi.FaceName.len) fi.FaceName[len] = 0;
@@ -902,6 +908,8 @@ pub const Terminal = struct {
         buf[prefix.len + enc_len] = 0x07;
         self.writeAll(buf[0 .. prefix.len + enc_len + 1]) catch {};
     }
+
+    pub const MAX_PASTE_BYTES: usize = 64 * 1024 * 1024;
 
     pub fn getSize(self: *const Terminal) Size {
         if (is_windows) {
@@ -1188,6 +1196,12 @@ pub const Terminal = struct {
         var attempts: usize = 0;
         while (attempts < 200) : (attempts += 1) {
             if (std.mem.indexOf(u8, self.in_buf.items, end_marker)) |idx| {
+                if (self.paste_buf.items.len + idx > MAX_PASTE_BYTES) {
+                    self.paste_buf.clearRetainingCapacity();
+                    self.consumeBytes(idx + end_marker.len);
+                    self.in_paste = false;
+                    return .none;
+                }
                 try self.paste_buf.appendSlice(self.in_buf.items[0..idx]);
                 self.consumeBytes(idx + end_marker.len);
                 self.in_paste = false;
@@ -1196,6 +1210,12 @@ pub const Terminal = struct {
             // Flush safe prefix that cannot be part of end_marker
             if (self.in_buf.items.len > end_marker.len) {
                 const safe = self.in_buf.items.len - end_marker.len;
+                if (self.paste_buf.items.len + safe > MAX_PASTE_BYTES) {
+                    self.paste_buf.clearRetainingCapacity();
+                    self.consumeBytes(self.in_buf.items.len);
+                    self.in_paste = false;
+                    return .none;
+                }
                 try self.paste_buf.appendSlice(self.in_buf.items[0..safe]);
                 self.consumeBytes(safe);
             }
@@ -1203,6 +1223,12 @@ pub const Terminal = struct {
             if (n == 0 and self.in_buf.items.len == 0) break;
         }
         // Fallback if paste end marker never arrived
+        if (self.paste_buf.items.len + self.in_buf.items.len > MAX_PASTE_BYTES) {
+            self.paste_buf.clearRetainingCapacity();
+            self.in_buf.clearRetainingCapacity();
+            self.in_paste = false;
+            return .none;
+        }
         try self.paste_buf.appendSlice(self.in_buf.items);
         self.in_buf.clearRetainingCapacity();
         self.in_paste = false;
@@ -1399,7 +1425,7 @@ fn parseCsi(buf: []const u8) ParseResult {
         };
         return .{
             .event = .{ .key = .{ .code = code, .ctrl = ctrl, .alt = alt, .shift = shift } },
-            .consumed = consumed,
+ .consumed = consumed,
         };
     }
 
@@ -1515,4 +1541,19 @@ test "Terminal input parsing for keys, modifiers, and SGR mouse" {
     const r5 = parseInput("\x08"); // Ctrl+H
     try std.testing.expect(r5.event.key.ctrl);
     try std.testing.expectEqual(KeyCode{ .char = 'h' }, r5.event.key.code);
+}
+
+fn appendWindowsArg(out: *std.ArrayList(u8), arg: []const u8) !void {
+    try out.append(' ');
+    try out.append('"');
+    for (arg) |ch| {
+        if (ch == '\\') {
+            try out.appendSlice("\\\\");
+        } else if (ch == '"') {
+            try out.appendSlice("\\\"");
+        } else {
+            try out.append(ch);
+        }
+    }
+    try out.append('"');
 }

@@ -20,7 +20,10 @@ pub fn build(b: *std.Build) void {
         exe_mod.linkSystemLibrary("user32", .{});
     }
 
-    if (optimize == .ReleaseSmall) {
+    const optimize_name = @tagName(optimize);
+    if (std.mem.eql(u8, optimize_name, "ReleaseSmall") or
+        std.mem.eql(u8, optimize_name, "small"))
+    {
         exe.root_module.strip = true;
     }
 
@@ -28,9 +31,6 @@ pub fn build(b: *std.Build) void {
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
 
     const run_step = b.step("run", "Run zedit");
     run_step.dependOn(&run_cmd.step);
