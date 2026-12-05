@@ -227,18 +227,17 @@ pub const TextBuffer = struct {
         defer self.allocator.free(temp_path);
 
         const file = std.fs.cwd().createFile(temp_path, .{ .truncate = true }) catch |err| return err;
+        var file_open = true;
         errdefer {
-            file.close();
+            if (file_open) file.close();
             std.fs.cwd().deleteFile(temp_path) catch {};
         }
 
         try file.writeAll(encoded);
         file.close();
+        file_open = false;
 
-        std.fs.cwd().rename(temp_path, file_path) catch |err| {
-            std.fs.cwd().deleteFile(temp_path) catch {};
-            return err;
-        };
+        try std.fs.cwd().rename(temp_path, file_path);
         self.saved_undo_len = self.undo_stack.items.len;
     }
 

@@ -8,6 +8,7 @@ const Regex = @import("regex.zig").Regex;
 const Match = @import("regex.zig").Match;
 const Explorer = @import("explorer.zig").Explorer;
 const Term = @import("terminal.zig");
+const Config = @import("config.zig").Config;
 
 const TAB_WIDTH: usize = 4;
 
@@ -37,6 +38,7 @@ const TabHit = struct {
 
 pub const Editor = struct {
     allocator: std.mem.Allocator,
+    config: Config,
     term: Term.Terminal,
     buffers: std.ArrayList(Buffer),
     active_idx: usize,
@@ -91,14 +93,30 @@ pub const Editor = struct {
     state_scratch: std.ArrayList(Syntax.LineState),
 
     pub fn init(allocator: std.mem.Allocator, initial_files: []const []const u8) !Editor {
-        var term = try Term.Terminal.init(allocator);
+        var cfg = Config.load(allocator);
+        errdefer cfg.deinit(allocator);
+
+        var term = try Term.Terminal.init(allocator, &cfg);
         errdefer term.deinit();
 
-        var explorer = try Explorer.init(allocator, ".");
+        const init_root = if (cfg.root_dir) |saved_dir| blk: {
+            if (std.fs.cwd().openDir(saved_dir, .{})) |d_val| {
+                var d = d_val;
+                d.close();
+                break :blk saved_dir;
+            } else |_| {
+                break :blk ".";
+            }
+        } else ".";
+
+        var explorer = try Explorer.init(allocator, init_root);
         errdefer explorer.deinit();
+        explorer.setWidth(cfg.explorer_width, term.last_size.cols);
+        explorer.visible = cfg.explorer_visible;
 
         var ed = Editor{
             .allocator = allocator,
+            .config = cfg,
             .term = term,
             .buffers = std.ArrayList(Buffer).init(allocator),
             .active_idx = 0,
@@ -111,7 +129,7 @@ pub const Editor = struct {
             .close_confirm = false,
             .forced_encoding = null,
             .encoding_picker_idx = 0,
-            .font_picker_idx = 0,
+            .font_picker_idx = term.font_preset_idx,
             .clipboard = std.ArrayList(u8).init(allocator),
             .status_msg = undefined,
             .status_msg_len = 0,
@@ -148,7 +166,7 @@ pub const Editor = struct {
 
         if (initial_files.len == 0) {
             try ed.newBuffer();
-            ed.setStatus("zedit ready — ^O Open │ ^F Find │ ^B Tree │ ^U/F2 Encoding │ ^S Save │ ^Q Quit", false);
+            ed.setStatus("zedit ready — ^O Open | ^F Find | ^B Tree | ^U/F2 Encoding | F4/Alt+F Font | ^S Save | ^Q Quit", false);
         } else {
             for (initial_files) |arg| {
                 // Check if arg is a directory
@@ -170,7 +188,16 @@ pub const Editor = struct {
         return ed;
     }
 
+    pub fn saveSessionConfig(self: *Editor) void {
+        self.term.captureConfigState(&self.config);
+        self.config.setRootDir(self.allocator, self.explorer.root_path) catch {};
+        self.config.explorer_width = self.explorer.width;
+        self.config.explorer_visible = self.explorer.visible;
+        self.config.save(self.allocator);
+    }
+
     pub fn deinit(self: *Editor) void {
+        self.saveSessionConfig();
         for (self.buffers.items) |*b| b.deinit();
         self.buffers.deinit();
         self.explorer.deinit();
@@ -185,6 +212,7 @@ pub const Editor = struct {
         self.token_scratch.deinit();
         self.state_scratch.deinit();
         self.term.deinit();
+        self.config.deinit(self.allocator);
     }
 
     pub fn run(self: *Editor) !void {
@@ -573,6 +601,7 @@ pub const Editor = struct {
         const opt = self.term.applyFontPreset(choice_idx);
         self.font_picker_idx = self.term.font_preset_idx;
         self.clear_screen_on_render = true;
+        self.saveSessionConfig();
         self.updateFontStatus(opt, true);
     }
 

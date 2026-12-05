@@ -69,7 +69,10 @@ const w32 = if (is_windows) struct {
     const IDC_IBEAM: usize = 32513;
     const IDC_ARROW: usize = 32512;
     const SW_SHOW: c_int = 5;
+    const SW_MAXIMIZE: c_int = 3;
+    const SW_SHOWMAXIMIZED: c_int = 3;
     const SW_HIDE: c_int = 0;
+    const WM_MOVE: UINT = 0x0003;
 
     const VK_BACK: usize = 0x08;
     const VK_TAB: usize = 0x09;
@@ -198,6 +201,15 @@ const w32 = if (is_windows) struct {
         tmCharSet: u8,
     };
 
+    const WINDOWPLACEMENT = extern struct {
+        length: UINT = @sizeOf(WINDOWPLACEMENT),
+        flags: UINT = 0,
+        showCmd: UINT = 0,
+        ptMinPosition: POINT = .{ .x = 0, .y = 0 },
+        ptMaxPosition: POINT = .{ .x = 0, .y = 0 },
+        rcNormalPosition: RECT = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 },
+    };
+
     extern "kernel32" fn GetModuleHandleW(lpModuleName: ?[*:0]const WCHAR) callconv(w.WINAPI) HINSTANCE;
     extern "kernel32" fn GetConsoleWindow() callconv(w.WINAPI) ?HWND;
 
@@ -228,6 +240,10 @@ const w32 = if (is_windows) struct {
     extern "user32" fn MsgWaitForMultipleObjects(nCount: DWORD, pHandles: ?[*]const HANDLE, fWaitAll: BOOL, dwMilliseconds: DWORD, dwWakeMask: DWORD) callconv(w.WINAPI) DWORD;
     extern "user32" fn GetKeyState(nVirtKey: c_int) callconv(w.WINAPI) i16;
     extern "user32" fn GetClientRect(hWnd: HWND, lpRect: *RECT) callconv(w.WINAPI) BOOL;
+    extern "user32" fn GetWindowRect(hWnd: HWND, lpRect: *RECT) callconv(w.WINAPI) BOOL;
+    extern "user32" fn GetWindowPlacement(hWnd: HWND, lpwndpl: *WINDOWPLACEMENT) callconv(w.WINAPI) BOOL;
+    extern "user32" fn IsZoomed(hWnd: HWND) callconv(w.WINAPI) BOOL;
+    extern "user32" fn IsIconic(hWnd: HWND) callconv(w.WINAPI) BOOL;
     extern "user32" fn InvalidateRect(hWnd: HWND, lpRect: ?*const RECT, bErase: BOOL) callconv(w.WINAPI) BOOL;
     extern "user32" fn BeginPaint(hWnd: HWND, lpPaint: *PAINTSTRUCT) callconv(w.WINAPI) HDC;
     extern "user32" fn EndPaint(hWnd: HWND, lpPaint: *const PAINTSTRUCT) callconv(w.WINAPI) BOOL;
@@ -338,13 +354,33 @@ pub const Win32Gui = if (is_windows) struct {
     high_surrogate: ?u16 = null,
     suppress_next_char: bool = false,
 
-    pub fn init(allocator: std.mem.Allocator, term: *Term.Terminal) !*Win32Gui {
+    // Persisted normal window position & size
+    win_x: i32 = 100,
+    win_y: i32 = 80,
+    win_w: i32 = 1120,
+    win_h: i32 = 740,
+    win_maximized: bool = false,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        term: *Term.Terminal,
+        init_x: ?i32,
+        init_y: ?i32,
+        init_w: ?i32,
+        init_h: ?i32,
+        init_maximized: bool,
+    ) !*Win32Gui {
         const self = try allocator.create(Win32Gui);
         self.* = .{
             .allocator = allocator,
             .term = term,
             .hwnd = undefined,
             .cells = std.ArrayList(Cell).init(allocator),
+            .win_x = init_x orelse 100,
+            .win_y = init_y orelse 80,
+            .win_w = init_w orelse 1120,
+            .win_h = init_h orelse 740,
+            .win_maximized = init_maximized,
         };
         g_gui = self;
 
@@ -359,16 +395,21 @@ pub const Win32Gui = if (is_windows) struct {
         };
         _ = w32.RegisterClassExW(&wc);
 
+        const create_x: c_int = if (init_x) |vx| @max(vx, -3000) else w32.CW_USEDEFAULT;
+        const create_y: c_int = if (init_y) |vy| @max(vy, -3000) else w32.CW_USEDEFAULT;
+        const create_w: c_int = if (init_w) |vw| std.math.clamp(vw, 320, 8192) else 1120;
+        const create_h: c_int = if (init_h) |vh| std.math.clamp(vh, 200, 8192) else 740;
+
         const title = [_:0]u16{ 'z', 'e', 'd', 'i', 't' };
         const hwnd = w32.CreateWindowExW(
             0,
             &class_name,
             &title,
-            w32.WS_OVERLAPPEDWINDOW | w32.WS_VISIBLE,
-            w32.CW_USEDEFAULT,
-            w32.CW_USEDEFAULT,
-            1120,
-            740,
+            w32.WS_OVERLAPPEDWINDOW,
+            create_x,
+            create_y,
+            create_w,
+            create_h,
             null,
             null,
             hinst,
@@ -379,6 +420,8 @@ pub const Win32Gui = if (is_windows) struct {
             return error.WindowCreationFailed;
         };
         self.hwnd = hwnd;
+
+        _ = w32.ShowWindow(hwnd, if (init_maximized) w32.SW_SHOWMAXIMIZED else w32.SW_SHOW);
 
         try self.resizeGrid(120, 36);
         self.setFont(term.active_font_name, term.font_height);
@@ -391,12 +434,41 @@ pub const Win32Gui = if (is_windows) struct {
             try self.resizeGrid(@intCast(cw), @intCast(ch));
         }
 
-        _ = w32.ShowWindow(hwnd, w32.SW_SHOW);
+        self.updateWindowPlacement();
         _ = w32.UpdateWindow(hwnd);
         _ = w32.SetForegroundWindow(hwnd);
         _ = w32.SetFocus(hwnd);
 
         return self;
+    }
+
+    pub fn updateWindowPlacement(self: *Win32Gui) void {
+        const zoomed = w32.IsZoomed(self.hwnd) != 0;
+        const iconic = w32.IsIconic(self.hwnd) != 0;
+        self.win_maximized = zoomed;
+
+        var wp = w32.WINDOWPLACEMENT{};
+        if (w32.GetWindowPlacement(self.hwnd, &wp) != 0) {
+            const nr = wp.rcNormalPosition;
+            if (nr.right > nr.left + 100 and nr.bottom > nr.top + 80) {
+                self.win_x = nr.left;
+                self.win_y = nr.top;
+                self.win_w = nr.right - nr.left;
+                self.win_h = nr.bottom - nr.top;
+                return;
+            }
+        }
+        if (!zoomed and !iconic) {
+            var wr: w32.RECT = undefined;
+            if (w32.GetWindowRect(self.hwnd, &wr) != 0) {
+                if (wr.right > wr.left + 100 and wr.bottom > wr.top + 80) {
+                    self.win_x = wr.left;
+                    self.win_y = wr.top;
+                    self.win_w = wr.right - wr.left;
+                    self.win_h = wr.bottom - wr.top;
+                }
+            }
+        }
     }
 
     pub fn deinit(self: *Win32Gui) void {
@@ -1021,7 +1093,12 @@ pub const Win32Gui = if (is_windows) struct {
                 _ = w32.EndPaint(hwnd, &ps);
                 return 0;
             },
+            w32.WM_MOVE => {
+                self.updateWindowPlacement();
+                return 0;
+            },
             w32.WM_SIZE => {
+                self.updateWindowPlacement();
                 const pix_w: i32 = @intCast(lparam & 0xFFFF);
                 const pix_h: i32 = @intCast((lparam >> 16) & 0xFFFF);
                 if (pix_w > 0 and pix_h > 0) {

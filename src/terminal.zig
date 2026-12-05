@@ -423,7 +423,9 @@ fn isKnown1To2FontName(name: []const u8) bool {
 }
 
 const Win32Gui = @import("win32_gui.zig").Win32Gui;
+const Config = @import("config.zig").Config;
 
+pub const MAX_PASTE_BYTES: usize = 64 * 1024 * 1024;
 pub var g_force_console_mode: bool = false;
 
 pub const Terminal = struct {
@@ -452,7 +454,7 @@ pub const Terminal = struct {
     paste_buf: std.ArrayList(u8),
     in_paste: bool,
 
-    pub fn init(allocator: std.mem.Allocator) !Terminal {
+    pub fn init(allocator: std.mem.Allocator, cfg: *const Config) !Terminal {
         var term = Terminal{
             .allocator = allocator,
             .stdin_file = std.io.getStdIn(),
@@ -467,7 +469,7 @@ pub const Terminal = struct {
             .win_gui = if (is_windows) null else {},
             .fonts = std.ArrayList(FontOption).init(allocator),
             .font_preset_idx = 0,
-            .font_height = 18,
+            .font_height = std.math.clamp(cfg.font_height, 10, 42),
             .active_font_name = "MS Gothic",
             .active_font_is_1to2 = true,
             .console_font_changeable = true,
@@ -478,9 +480,46 @@ pub const Terminal = struct {
         };
         errdefer term.freeFonts();
         try term.discoverMonospaceFonts();
-        try term.enableRawMode();
+
+        // Match saved font name if present in config
+        if (cfg.font_name) |saved_font| {
+            for (term.fonts.items, 0..) |opt, idx| {
+                if (std.ascii.eqlIgnoreCase(opt.name, saved_font) or
+                    std.ascii.eqlIgnoreCase(opt.win_face, saved_font) or
+                    std.mem.eql(u8, opt.name, saved_font) or
+                    std.mem.eql(u8, opt.win_face, saved_font))
+                {
+                    term.font_preset_idx = idx;
+                    term.active_font_name = opt.name;
+                    term.active_font_is_1to2 = opt.is_strict_1to2;
+                    break;
+                }
+            }
+        }
+
+        try term.enableRawMode(cfg);
         term.last_size = term.getSize();
         return term;
+    }
+
+    pub fn captureConfigState(self: *const Terminal, cfg: *Config) void {
+        cfg.font_height = self.font_height;
+        if (self.fonts.items.len > 0) {
+            const cur_opt = self.fonts.items[self.font_preset_idx % self.fonts.items.len];
+            cfg.setFontName(self.allocator, cur_opt.name) catch {};
+        } else {
+            cfg.setFontName(self.allocator, self.active_font_name) catch {};
+        }
+        if (is_windows) {
+            if (self.win_gui) |gui| {
+                gui.updateWindowPlacement();
+                cfg.window_x = gui.win_x;
+                cfg.window_y = gui.win_y;
+                cfg.window_w = gui.win_w;
+                cfg.window_h = gui.win_h;
+                cfg.window_maximized = gui.win_maximized;
+            }
+        }
     }
 
     fn freeFonts(self: *Terminal) void {
@@ -646,6 +685,7 @@ pub const Terminal = struct {
 
         var cmd_utf8 = std.ArrayList(u8).init(allocator);
         defer cmd_utf8.deinit();
+        appendWindowsArg(&cmd_utf8, conhost_utf8.items) catch return false;
         appendWindowsArg(&cmd_utf8, exe_path) catch return false;
         for (raw_args[1..]) |a| {
             appendWindowsArg(&cmd_utf8, a) catch return false;
@@ -676,19 +716,28 @@ pub const Terminal = struct {
         return false;
     }
 
-    fn enableRawMode(self: *Terminal) !void {
+    fn enableRawMode(self: *Terminal, cfg: *const Config) !void {
         if (is_windows) {
             // Solution B (default on Windows): Open dedicated Win32 GDI window with 100% font control & 1:2 cell alignment!
             if (!g_force_console_mode) {
                 if (self.fonts.items.len > 0) {
-                    self.active_font_name = self.fonts.items[0].name;
-                    self.active_font_is_1to2 = self.fonts.items[0].is_strict_1to2;
+                    const idx = self.font_preset_idx % self.fonts.items.len;
+                    self.active_font_name = self.fonts.items[idx].name;
+                    self.active_font_is_1to2 = self.fonts.items[idx].is_strict_1to2;
                 }
-                if (Win32Gui.init(self.allocator, self)) |gui| {
+                if (Win32Gui.init(
+                    self.allocator,
+                    self,
+                    cfg.window_x,
+                    cfg.window_y,
+                    cfg.window_w,
+                    cfg.window_h,
+                    cfg.window_maximized,
+                )) |gui| {
                     self.win_gui = gui;
                     self.raw_enabled = true;
                     self.console_font_changeable = true;
-                    _ = self.applyFontPreset(0);
+                    _ = self.applyFontPreset(self.font_preset_idx);
                     return;
                 } else |_| {
                     // Fallback to console mode if GUI window creation fails (e.g. headless SSH session)
@@ -719,11 +768,11 @@ pub const Terminal = struct {
             self.orig_font.cbSize = @sizeOf(win32.CONSOLE_FONT_INFOEX);
             if (win32.GetCurrentConsoleFontEx(conout.handle, 0, &self.orig_font) != 0) {
                 self.has_orig_font = true;
-                if (self.orig_font.dwFontSize.Y >= 10 and self.orig_font.dwFontSize.Y <= 48) {
+                if (cfg.font_name == null and self.orig_font.dwFontSize.Y >= 10 and self.orig_font.dwFontSize.Y <= 48) {
                     self.font_height = self.orig_font.dwFontSize.Y;
                 }
             }
-            _ = self.applyFontPreset(0);
+            _ = self.applyFontPreset(self.font_preset_idx);
             return;
         } else {
             const fd = self.stdin_file.handle;
@@ -908,8 +957,6 @@ pub const Terminal = struct {
         buf[prefix.len + enc_len] = 0x07;
         self.writeAll(buf[0 .. prefix.len + enc_len + 1]) catch {};
     }
-
-    pub const MAX_PASTE_BYTES: usize = 64 * 1024 * 1024;
 
     pub fn getSize(self: *const Terminal) Size {
         if (is_windows) {
@@ -1541,19 +1588,41 @@ test "Terminal input parsing for keys, modifiers, and SGR mouse" {
     const r5 = parseInput("\x08"); // Ctrl+H
     try std.testing.expect(r5.event.key.ctrl);
     try std.testing.expectEqual(KeyCode{ .char = 'h' }, r5.event.key.code);
+
+    try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), MAX_PASTE_BYTES);
+
+    var cmd = std.ArrayList(u8).init(std.testing.allocator);
+    defer cmd.deinit();
+    try appendWindowsArg(&cmd, "C:\\Windows\\System32\\conhost.exe");
+    try appendWindowsArg(&cmd, "C:\\Program Files\\zedit\\zedit.exe");
+    try appendWindowsArg(&cmd, "foo\"bar\\");
+    try std.testing.expectEqualStrings(
+        "\"C:\\Windows\\System32\\conhost.exe\" \"C:\\Program Files\\zedit\\zedit.exe\" \"foo\\\"bar\\\\\"",
+        cmd.items,
+    );
 }
 
 fn appendWindowsArg(out: *std.ArrayList(u8), arg: []const u8) !void {
-    try out.append(' ');
+    if (out.items.len > 0) try out.append(' ');
     try out.append('"');
+    var backslashes: usize = 0;
     for (arg) |ch| {
         if (ch == '\\') {
-            try out.appendSlice("\\\\");
+            backslashes += 1;
         } else if (ch == '"') {
-            try out.appendSlice("\\\"");
+            try out.appendNTimes('\\', backslashes * 2 + 1);
+            try out.append('"');
+            backslashes = 0;
         } else {
+            if (backslashes > 0) {
+                try out.appendNTimes('\\', backslashes);
+                backslashes = 0;
+            }
             try out.append(ch);
         }
+    }
+    if (backslashes > 0) {
+        try out.appendNTimes('\\', backslashes * 2);
     }
     try out.append('"');
 }

@@ -2,7 +2,7 @@ const std = @import("std");
 const Editor = @import("editor.zig").Editor;
 const Term = @import("terminal.zig");
 
-pub const VERSION = "0.3.0";
+pub const VERSION = "0.4.1";
 
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
@@ -84,6 +84,7 @@ fn printHelp() !void {
 }
 
 test {
+    _ = @import("config.zig");
     _ = @import("encoding.zig");
     _ = @import("buffer.zig");
     _ = @import("regex.zig");
